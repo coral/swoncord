@@ -1,6 +1,6 @@
 //! Bounded persistent logs for launches from Finder and at login.
 
-use pretty_env_logger::env_logger::{Target, WriteStyle};
+use env_logger::{Target, WriteStyle};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ pub fn init() {
             None
         }
     };
-    pretty_env_logger::formatted_builder()
+    env_logger::Builder::new()
         .parse_filters(&std::env::var("RUST_LOG").unwrap_or_else(|_| "swoncord=info".into()))
         .write_style(WriteStyle::Never)
         .format(|buf, record| {

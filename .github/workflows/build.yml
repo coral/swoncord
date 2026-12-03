@@ -1,7 +1,10 @@
 name: Build and package
 
 on:
+  # Branches other than master are built through their pull request only.
   push:
+    branches: [master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -62,7 +65,7 @@ jobs:
   sign-macos:
     name: Sign and notarize macOS DMG
     needs: macos
-    if: github.repository == 'coral/swoncord' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && github.event_name != 'pull_request'
+    if: github.repository == 'coral/swoncord' && startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
     runs-on: macos-15
     environment: release
     timeout-minutes: 45

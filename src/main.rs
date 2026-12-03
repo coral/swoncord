@@ -1,4 +1,4 @@
-use crossbeam::channel::bounded;
+use crossbeam_channel::bounded;
 use log::info;
 use objc2::MainThreadMarker;
 use std::sync::Arc;

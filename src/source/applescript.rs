@@ -16,7 +16,7 @@ use block2::RcBlock;
 use log::error;
 use objc2_foundation::NSTimer;
 use osakit::declare_script;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::ptr::NonNull;
 
 /// How often to poll Swinsian, in seconds (`NSTimer` takes an `NSTimeInterval`).
@@ -27,17 +27,20 @@ const POLL_INTERVAL_SECS: f64 = 30.0;
 declare_script! {
     #[language(JavaScript)]
     #[source(r#"
-    function isRunning(appName) {
-        const systemEvents = Application("System Events");
-        return systemEvents.processes.name().includes(appName);
-    }
-
     function get() {
-        if (!isRunning("Swinsian")) {
+        // `running()` asks the system, not Swinsian: it neither launches the
+        // app nor needs a second Automation grant for System Events. Resolving
+        // the name throws when Swinsian is not installed.
+        let swinsian;
+        try {
+            swinsian = Application("Swinsian");
+            if (!swinsian.running()) {
+                return { state: "stopped" };
+            }
+        } catch (error) {
             return { state: "stopped" };
         }
 
-        const swinsian = Application("Swinsian");
         const state = swinsian.playerState();
 
         if (state === "stopped") {
@@ -46,13 +49,14 @@ declare_script! {
 
         const track = swinsian.currentTrack();
         const metadata = {
-            format: track.kind(),
-            song: track.name(),
-            artist: track.artist(),
-            album: track.album(),
-            dur: track.duration()
+            // Untagged fields arrive as missing values (null).
+            format: track.kind() || "",
+            song: track.name() || "",
+            artist: track.artist() || "",
+            album: track.album() || "",
+            dur: track.duration() || 0
         };
-        metadata.pos = swinsian.playerPosition();
+        metadata.pos = swinsian.playerPosition() || 0;
         return {
             state: state,
             track: metadata,
@@ -74,19 +78,28 @@ pub enum PlaybackState {
     Unknown,
 }
 
+/// `#[serde(default)]` alone covers absent keys; a null must not fail the poll.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Debug, PartialEq)]
 pub struct Track {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub format: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub song: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub artist: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub album: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub pos: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub dur: f64,
 }
 
@@ -213,6 +226,17 @@ mod tests {
         assert_eq!(track.file_type.as_deref(), Some("AAC"));
         assert_eq!(track.position, Some(30.0));
         assert_eq!(track.duration, Some(200.0));
+    }
+
+    #[test]
+    fn null_and_absent_track_fields_do_not_fail_the_poll() {
+        let json = r#"{"state": "playing", "track": {"song": "Song", "album": null, "dur": null}}"#;
+        let ps: PlayerState = serde_json::from_str(json).unwrap();
+        let track = ps.into_update(1000).track;
+        assert_eq!(track.title, "Song");
+        assert_eq!(track.album, "");
+        assert_eq!(track.artist, "");
+        assert_eq!(track.duration, Some(0.0));
     }
 
     #[test]

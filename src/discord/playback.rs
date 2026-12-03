@@ -11,9 +11,19 @@ pub(super) struct ArtworkRequest {
     pub track: TrackInfo,
 }
 
+/// The outcome of one artwork lookup. Only `Failed` is worth retrying.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Cover {
+    Found(String),
+    /// The lookup completed and there is no art for this album.
+    Missing,
+    /// The lookup did not complete (network, timeout, cancellation).
+    Failed,
+}
+
 pub(super) struct ArtworkResult {
     pub generation: u64,
-    pub cover: Option<String>,
+    pub cover: Cover,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,7 +80,8 @@ impl Playback {
                         self.retry_delay = None;
                         self.generation = self.generation.wrapping_add(1);
                         self.cover = None;
-                        request = Some(ArtworkRequest {
+                        // Without an album name there is nothing to search for.
+                        request = (!track.album.trim().is_empty()).then(|| ArtworkRequest {
                             generation: self.generation,
                             track: track.clone(),
                         });
@@ -104,18 +115,28 @@ impl Playback {
     /// a later album (including a return to this album) or revive stopped playback.
     pub fn accept_artwork(&mut self, result: ArtworkResult, now: Instant) {
         if self.current.is_some() && result.generation == self.generation {
-            self.cover = result.cover;
-            if self.cover.is_none() {
-                let delay = self.retry_delay.unwrap_or(ART_RETRY_INITIAL);
-                self.retry_at = Some(now + delay);
-                self.retry_delay = Some((delay * 2).min(ART_RETRY_MAX));
-                log::info!(
-                    "Artwork retry scheduled in {delay:?}: generation={}",
-                    self.generation
-                );
-            } else {
-                self.retry_at = None;
-                self.retry_delay = None;
+            match result.cover {
+                Cover::Found(cover) => {
+                    self.cover = Some(cover);
+                    self.retry_at = None;
+                    self.retry_delay = None;
+                }
+                // A definitive answer: asking again would return the same.
+                Cover::Missing => {
+                    self.cover = None;
+                    self.retry_at = None;
+                    self.retry_delay = None;
+                }
+                Cover::Failed => {
+                    self.cover = None;
+                    let delay = self.retry_delay.unwrap_or(ART_RETRY_INITIAL);
+                    self.retry_at = Some(now + delay);
+                    self.retry_delay = Some((delay * 2).min(ART_RETRY_MAX));
+                    log::info!(
+                        "Artwork retry scheduled in {delay:?}: generation={}",
+                        self.generation
+                    );
+                }
             }
         }
     }
@@ -131,6 +152,15 @@ impl Playback {
             generation: self.generation,
             track: self.current.clone()?,
         })
+    }
+
+    /// How long until [`Self::retry_artwork`] has work, for the worker's sleep.
+    pub fn retry_wait(&self, now: Instant) -> Option<Duration> {
+        if self.last_state != State::Playing {
+            return None;
+        }
+        self.retry_at
+            .map(|retry_at| retry_at.saturating_duration_since(now))
     }
 
     pub fn presence(&self, enabled: bool) -> Option<Presence<'_>> {
@@ -200,7 +230,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: request.generation,
-                cover: Some("art".into()),
+                cover: Cover::Found("art".into()),
             },
             Instant::now(),
         );
@@ -230,7 +260,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: first.generation,
-                cover: Some("stale".into()),
+                cover: Cover::Found("stale".into()),
             },
             Instant::now(),
         );
@@ -238,7 +268,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: current.generation,
-                cover: Some("current".into()),
+                cover: Cover::Found("current".into()),
             },
             Instant::now(),
         );
@@ -255,7 +285,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: request.generation,
-                cover: Some("old".into()),
+                cover: Cover::Found("old".into()),
             },
             Instant::now(),
         );
@@ -317,7 +347,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: request.generation,
-                cover: Some("art".into()),
+                cover: Cover::Found("art".into()),
             },
             Instant::now(),
         );
@@ -339,7 +369,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: first.generation,
-                cover: None,
+                cover: Cover::Failed,
             },
             now,
         );
@@ -366,7 +396,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: retry.generation,
-                cover: Some("art".into()),
+                cover: Cover::Found("art".into()),
             },
             now,
         );
@@ -375,6 +405,44 @@ mod tests {
             playback
                 .retry_artwork(now + Duration::from_secs(3600))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn album_with_no_art_is_not_retried() {
+        let mut playback = Playback::default();
+        let now = Instant::now();
+        let first = playback
+            .apply(update(State::Playing, "Song", None, 1000))
+            .unwrap();
+        playback.accept_artwork(
+            ArtworkResult {
+                generation: first.generation,
+                cover: Cover::Missing,
+            },
+            now,
+        );
+        assert!(playback.presence(true).unwrap().cover.is_none());
+        assert!(playback.retry_wait(now).is_none());
+        assert!(
+            playback
+                .retry_artwork(now + Duration::from_secs(3600))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn track_without_an_album_requests_no_artwork() {
+        let mut playback = Playback::default();
+        let mut single = update(State::Playing, "Song", None, 1000);
+        single.track.album = "  ".into();
+        assert!(playback.apply(single).is_none());
+        assert!(playback.presence(true).unwrap().cover.is_none());
+        // A real album afterwards is still looked up.
+        assert!(
+            playback
+                .apply(update(State::Playing, "Next", None, 1001))
+                .is_some()
         );
     }
 
@@ -389,7 +457,7 @@ mod tests {
             playback.accept_artwork(
                 ArtworkResult {
                     generation: first.generation,
-                    cover: None,
+                    cover: Cover::Failed,
                 },
                 now,
             );
@@ -407,7 +475,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: first.generation,
-                cover: None,
+                cover: Cover::Failed,
             },
             now,
         );
@@ -419,7 +487,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: current.generation,
-                cover: None,
+                cover: Cover::Failed,
             },
             now,
         );
@@ -450,7 +518,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: first.generation,
-                cover: Some("album art".into()),
+                cover: Cover::Found("album art".into()),
             },
             Instant::now(),
         );
@@ -470,7 +538,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: first.generation,
-                cover: None,
+                cover: Cover::Failed,
             },
             now,
         );
@@ -503,7 +571,7 @@ mod tests {
         playback.accept_artwork(
             ArtworkResult {
                 generation: first.generation,
-                cover: Some("old".into()),
+                cover: Cover::Found("old".into()),
             },
             Instant::now(),
         );

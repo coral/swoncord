@@ -1,59 +1,51 @@
 //! Album art lookup via MusicBrainz + CoverArtArchive.
 
+use super::playback::Cover;
 use crate::error::Error;
 use crate::track::TrackInfo;
-use musicbrainz_rs::api_bindium::ureq::{Agent, config::Config};
+use musicbrainz_rs::api_bindium::ureq::{self, Agent, config::Config};
 use musicbrainz_rs::client::MusicBrainzClient;
-use musicbrainz_rs::entity::release_group::{ReleaseGroup, ReleaseGroupSearchQuery};
+use musicbrainz_rs::entity::release_group::ReleaseGroup;
 use musicbrainz_rs::prelude::*;
-use regex::Regex;
-use reqwest::blocking::Client as HttpClient;
 use std::time::Duration;
 
-/// Strips trailing parenthetical/bracketed qualifiers from an album name, e.g.
-/// "Album (Deluxe Edition)" or "Album [Remaster] (Bonus)" -> "Album". Used as a
-/// last-ditch broadening of the MusicBrainz search.
-const ALBUM_CLEAN_PATTERN: &str = r"\s+[\(\[][^\(\)\[\]]*[\)\]](\s+[\(\[][^\(\)\[\]]*[\)\]])*$";
+const USER_AGENT: &str = concat!(
+    "Swoncord/",
+    env!("CARGO_PKG_VERSION"),
+    " ( https://jonasbengtson.se )"
+);
+
+/// MusicBrainz relevance (0–100) below which a hit is a different album that
+/// merely shares words with the one playing.
+const MIN_SCORE: u8 = 90;
 
 pub(super) trait ArtworkLookup {
-    fn lookup(&mut self, track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Option<String>;
+    fn lookup(&mut self, track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Cover;
 }
 
 /// Resolves an album's front cover-art URL from its metadata.
 pub struct AlbumArtRequester {
     client: MusicBrainzClient,
-    http: HttpClient,
-    /// Strips trailing "(Deluxe)"/"[Remaster]"-style qualifiers from albums.
-    album_filter: Regex,
+    /// Shared with `client`, so both upstreams have the same deadline.
+    http: Agent,
 }
 
 impl AlbumArtRequester {
     pub fn new() -> Self {
-        let mut client = MusicBrainzClient::default();
-        client.api_client.agent = Agent::new_with_config(
+        // Only the artwork helper waits on these requests.
+        let http = Agent::new_with_config(
             Config::builder()
-                .user_agent("SwinsianRichPresence/1.0.0 ( https://jonasbengtson.se )")
+                .user_agent(USER_AGENT)
                 .timeout_global(Some(Duration::from_secs(10)))
                 .build(),
         );
+        let mut client = MusicBrainzClient::default();
+        client.api_client.agent = http.clone();
         // This is an attempt count, not additional retries. Disable internal
         // retry sleeps so stale artwork cannot occupy the worker indefinitely.
         client.api_client.max_retries = 1;
 
-        // Both upstreams have deadlines; only the artwork worker waits on them.
-        let http = HttpClient::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("HTTP client builds from a static config");
-
-        // Constant pattern verified by the unit tests below.
-        let album_filter = Regex::new(ALBUM_CLEAN_PATTERN).expect("album-clean regex is valid");
-
-        Self {
-            client,
-            http,
-            album_filter,
-        }
+        Self { client, http }
     }
 
     /// Returns the front cover-art URL for `t`'s album, or [`Error::NoData`] if
@@ -70,51 +62,86 @@ impl AlbumArtRequester {
     }
 
     fn check_cover(&self, url: &str) -> Result<(), Error> {
-        let response = self.http.head(url).send()?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(Error::NoData);
+        match self.http.head(url).call() {
+            Ok(_) => Ok(()),
+            Err(ureq::Error::StatusCode(404)) => Err(Error::NoData),
+            Err(error) => Err(error.into()),
         }
-        response.error_for_status()?;
-        Ok(())
     }
 
-    /// Searches MusicBrainz from most to least specific, returning the first
-    /// matching release-group id: artist+album, then album, then cleaned album.
+    /// Searches MusicBrainz for the album as tagged, then with trailing
+    /// qualifiers stripped, returning the first confident release-group id.
+    /// The artist stays in both queries: an album name alone matches whichever
+    /// "Greatest Hits" MusicBrainz ranks first.
     fn find_release(&self, t: &TrackInfo) -> Result<String, Error> {
-        let cleaned_album = self.clean_album_name(&t.album);
-        let queries = [
-            ReleaseGroupSearchQuery::query_builder()
-                .artist(&t.artist)
-                .and()
-                .release_group(&t.album)
-                .build(),
-            ReleaseGroupSearchQuery::query_builder()
-                .and()
-                .release_group(&t.album)
-                .build(),
-            ReleaseGroupSearchQuery::query_builder()
-                .and()
-                .release_group(&cleaned_album)
-                .build(),
-        ];
+        let (artist, album) = (t.artist.trim(), t.album.trim());
+        if album.is_empty() {
+            return Err(Error::NoData);
+        }
+        let cleaned = clean_album_name(album);
+        let mut albums = vec![album];
+        if !cleaned.is_empty() && cleaned != album {
+            albums.push(cleaned);
+        }
 
-        for (index, query) in queries.into_iter().enumerate() {
+        for (index, album) in albums.into_iter().enumerate() {
             // The synchronous MusicBrainz client has no built-in rate limiter.
             if index > 0 {
                 std::thread::sleep(Duration::from_secs(1));
             }
-            let results = ReleaseGroup::search(query).execute_with_client(&self.client)?;
-            if let Some(first) = results.entities.into_iter().next() {
-                return Ok(first.id);
+            let results = ReleaseGroup::search(release_group_query(artist, album))
+                .execute_with_client(&self.client)?;
+            // Results are ordered by score, so the first confident hit is the best.
+            if let Some(group) = results
+                .entities
+                .into_iter()
+                .find(|group| group.score.is_none_or(|score| score >= MIN_SCORE))
+            {
+                return Ok(group.id);
             }
         }
 
         Err(Error::NoData)
     }
+}
 
-    fn clean_album_name(&self, album: &str) -> String {
-        self.album_filter.replace(album, "").to_string()
+fn release_group_query(artist: &str, album: &str) -> String {
+    if artist.is_empty() {
+        return format!("releasegroup:{}", phrase(album));
     }
+    format!(
+        "artist:{} AND releasegroup:{}",
+        phrase(artist),
+        phrase(album)
+    )
+}
+
+/// A quoted Lucene phrase. Quoting neutralizes every operator except the quote
+/// and the escape character themselves.
+fn phrase(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Strips trailing parenthetical/bracketed qualifiers from an album name, e.g.
+/// "Album (Deluxe Edition)" or "Album [Remaster] (Bonus)" -> "Album". Each
+/// qualifier must be separated from what precedes it by whitespace.
+fn clean_album_name(album: &str) -> &str {
+    let mut rest = album;
+    while let Some(body) = rest.strip_suffix([')', ']']) {
+        let Some(open) = body.rfind(['(', '[', ')', ']']) else {
+            break;
+        };
+        if !body[open..].starts_with(['(', '[']) {
+            break;
+        }
+        let before = &body[..open];
+        let trimmed = before.trim_end();
+        if trimmed.len() == before.len() {
+            break;
+        }
+        rest = trimmed;
+    }
+    rest
 }
 
 #[cfg(test)]
@@ -149,14 +176,16 @@ mod tests {
             }
         });
         let mut requester = AlbumArtRequester::new();
-        requester.http = HttpClient::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-        assert!(
-            matches!(requester.check_cover(&url), Err(Error::Http(error)) if error.status() == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE))
+        requester.http = Agent::new_with_config(
+            Config::builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(2)))
+                .build(),
         );
+        assert!(matches!(
+            requester.check_cover(&url),
+            Err(Error::Http(ureq::Error::StatusCode(503)))
+        ));
         assert!(matches!(requester.check_cover(&url), Err(Error::NoData)));
         assert!(requester.check_cover(&url).is_ok());
         worker.join().unwrap();
@@ -164,17 +193,34 @@ mod tests {
 
     #[test]
     fn clean_album_name_strips_trailing_qualifiers() {
-        let r = AlbumArtRequester::new();
-        assert_eq!(r.clean_album_name("Album (Deluxe Edition)"), "Album");
-        assert_eq!(r.clean_album_name("Album [Remaster]"), "Album");
-        assert_eq!(r.clean_album_name("Album [Remaster] (Bonus)"), "Album");
+        assert_eq!(clean_album_name("Album (Deluxe Edition)"), "Album");
+        assert_eq!(clean_album_name("Album [Remaster]"), "Album");
+        assert_eq!(clean_album_name("Album [Remaster] (Bonus)"), "Album");
+        assert_eq!(clean_album_name("Album  (Live)\t[2019]"), "Album");
+        assert_eq!(clean_album_name("Ålbum (Édition Deluxe)"), "Ålbum");
     }
 
     #[test]
     fn clean_album_name_leaves_plain_names_untouched() {
-        let r = AlbumArtRequester::new();
-        assert_eq!(r.clean_album_name("Plain Album"), "Plain Album");
+        assert_eq!(clean_album_name("Plain Album"), "Plain Album");
         // Parentheses that are part of the title (not trailing-separated) stay.
-        assert_eq!(r.clean_album_name("Album(NoSpace)"), "Album(NoSpace)");
+        assert_eq!(clean_album_name("Album(NoSpace)"), "Album(NoSpace)");
+        assert_eq!(clean_album_name("Album (A)(B)"), "Album (A)(B)");
+        assert_eq!(clean_album_name("Album (Live) Again"), "Album (Live) Again");
+        assert_eq!(clean_album_name("Album (a (b))"), "Album (a (b))");
+        assert_eq!(clean_album_name("Album )"), "Album )");
+    }
+
+    #[test]
+    fn queries_keep_the_artist_and_escape_quotes() {
+        assert_eq!(
+            release_group_query("David Bowie", r#""Heroes""#),
+            r#"artist:"David Bowie" AND releasegroup:"\"Heroes\"""#
+        );
+        assert_eq!(
+            release_group_query("AC/DC", r"Back\Black"),
+            r#"artist:"AC/DC" AND releasegroup:"Back\\Black""#
+        );
+        assert_eq!(release_group_query("", "Album"), r#"releasegroup:"Album""#);
     }
 }

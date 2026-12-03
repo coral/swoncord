@@ -1,7 +1,7 @@
 //! A bounded mailbox: producers replace the pending value instead of waiting
 //! for a consumer that may be doing I/O.
 
-use crossbeam::channel::{self, TrySendError};
+use crossbeam_channel::{self as channel, TrySendError};
 use std::sync::{Arc, Mutex};
 
 pub struct Sender<T> {

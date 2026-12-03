@@ -7,7 +7,7 @@ pub enum Error {
     #[error("musicbrainz error")]
     MusicBrainz(#[source] Box<musicbrainz_rs::ApiEndpointError>),
     #[error("cover art request failed: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[from] musicbrainz_rs::api_bindium::ureq::Error),
 }
 
 impl From<musicbrainz_rs::ApiEndpointError> for Error {

@@ -2,6 +2,11 @@
 name = "swoncord"
 version = "1.0.4"
 edition = "2024"
+rust-version = "1.88"
+description = "Discord rich presence for Swinsian"
+license = "WTFPL"
+repository = "https://github.com/coral/swoncord"
+publish = false
 
 [dependencies]
 objc2 = "0.6.4"
@@ -46,14 +51,12 @@ objc2-service-management = { version = "0.3.2", default-features = false, featur
     "SMAppService",
 ] }
 block2 = "0.6.2"
-crossbeam = "0.8.5"
+crossbeam-channel = "0.5.15"
 discord-rich-presence = "1.1.0"
 log = "0.4.34"
-pretty_env_logger = "0.5.0"
+env_logger = { version = "0.11.6", default-features = false, features = ["humantime"] }
 thiserror = "2.0.20"
 musicbrainz_rs = { version = "0.14.0", default-features = false, features = ["sync", "rustls"] }
-reqwest = { version = "0.13.5", features = ["blocking"] }
-regex = "1.13.1"
 serde = "1.0.229"
 serde_json = "1.0.151"
 socket2 = "0.5.9"
@@ -70,6 +73,7 @@ strip = true         # drop debug symbols from the final binary
 [package.metadata.bundle]
 name = "Swoncord"
 identifier = "com.oblique.media.swoncord"
+osx_minimum_system_version = "13.0"
 icon = ["assets/icon.icns"]
 osx_info_plist_exts = ["Resources/Info.plist"]
 category = "public.app-category.utilities"

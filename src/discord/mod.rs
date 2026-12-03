@@ -11,8 +11,9 @@ use crate::track::TrackUpdate;
 use albumart::ArtworkLookup;
 use artwork_process::ArtworkProcess;
 pub(crate) use artwork_process::run_helper;
-use crossbeam::channel::{self, Receiver};
-use playback::{ArtworkRequest, ArtworkResult, Playback};
+use crossbeam_channel::{self as channel, Receiver};
+use playback::{ArtworkRequest, ArtworkResult, Cover, Playback};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -47,12 +48,34 @@ fn run_artwork(
     results: latest::Sender<ArtworkResult>,
 ) {
     let mut next_lookup = Instant::now();
+    // Definitive answers for this session, so returning to an album (or one
+    // with no art) costs nothing. Failures are never cached.
+    let mut known: HashMap<(String, String), Cover> = HashMap::new();
     while requests.ready().recv().is_ok() {
-        // Space searches across helpers too, including during rapid skipping.
-        thread::sleep(next_lookup.saturating_duration_since(Instant::now()));
         let Some(request) = requests.take() else {
             continue;
         };
+        let key = (request.track.artist.clone(), request.track.album.clone());
+        if let Some(cover) = known.get(&key) {
+            log::info!(
+                "Artwork lookup answered from cache: generation={}, cover={cover:?}",
+                request.generation
+            );
+            let result = ArtworkResult {
+                generation: request.generation,
+                cover: cover.clone(),
+            };
+            if results.send(result).is_err() {
+                break;
+            }
+            continue;
+        }
+        // Space searches across helpers too, including during rapid skipping.
+        thread::sleep(next_lookup.saturating_duration_since(Instant::now()));
+        if requests.has_pending() {
+            // Superseded while waiting; its wakeup is still queued.
+            continue;
+        }
         log::info!(
             "Artwork lookup starting: generation={}, artist={:?}, album={:?}",
             request.generation,
@@ -71,6 +94,9 @@ fn run_artwork(
             started.elapsed(),
             result.cover
         );
+        if result.cover != Cover::Failed {
+            known.insert(key, result.cover.clone());
+        }
         if results.send(result).is_err() {
             break;
         }
@@ -107,11 +133,15 @@ fn pump<T: Transport, C: Clock>(
         connection.publish(playback.presence(is_enabled), is_enabled != was_enabled);
         was_enabled = is_enabled;
 
+        let mut timeout = connection.wait_timeout();
+        if let Some(retry) = playback.retry_wait(Instant::now()) {
+            timeout = timeout.min(retry);
+        }
         channel::select! {
             recv(rx.ready()) -> event => if event.is_err() { break; },
             recv(wake) -> event => if event.is_err() { wake = channel::never(); },
             recv(art_ready) -> event => if event.is_err() { art_ready = channel::never(); },
-            default(connection.wait_timeout()) => {},
+            default(timeout) => {},
         }
     }
 }
@@ -128,10 +158,10 @@ mod tests {
         release: Receiver<()>,
     }
     impl ArtworkLookup for BlockedLookup {
-        fn lookup(&mut self, track: &TrackInfo, _cancelled: &dyn Fn() -> bool) -> Option<String> {
+        fn lookup(&mut self, track: &TrackInfo, _cancelled: &dyn Fn() -> bool) -> Cover {
             self.started.send(track.title.clone()).unwrap();
             self.release.recv().unwrap();
-            Some(format!("art:{}", track.title))
+            Cover::Found(format!("art:{}", track.title))
         }
     }
 
@@ -176,6 +206,7 @@ mod tests {
             state: State::Playing,
             track: TrackInfo {
                 title: "Song".into(),
+                album: "Album".into(),
                 ..Default::default()
             },
             observed_at: 1000,
@@ -218,19 +249,15 @@ mod tests {
             release: Receiver<()>,
         }
         impl ArtworkLookup for CancellableLookup {
-            fn lookup(
-                &mut self,
-                track: &TrackInfo,
-                cancelled: &dyn Fn() -> bool,
-            ) -> Option<String> {
+            fn lookup(&mut self, track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Cover {
                 self.started.send(track.album.clone()).unwrap();
                 loop {
                     if cancelled() {
                         self.cancelled.send(track.album.clone()).unwrap();
-                        return None;
+                        return Cover::Failed;
                     }
                     if self.release.recv_timeout(Duration::from_millis(5)).is_ok() {
-                        return Some(format!("art:{}", track.album));
+                        return Cover::Found(format!("art:{}", track.album));
                     }
                 }
             }
@@ -270,7 +297,63 @@ mod tests {
         worker.join().unwrap();
         let result = artwork.take().unwrap();
         assert_eq!(result.generation, 3);
-        assert_eq!(result.cover.as_deref(), Some("art:C"));
+        assert_eq!(result.cover, Cover::Found("art:C".into()));
+    }
+
+    #[test]
+    fn definitive_answers_are_cached_per_album_and_failures_are_not() {
+        struct Scripted {
+            answers: Vec<Cover>,
+            calls: channel::Sender<String>,
+        }
+        impl ArtworkLookup for Scripted {
+            fn lookup(&mut self, track: &TrackInfo, _cancelled: &dyn Fn() -> bool) -> Cover {
+                self.calls.send(track.album.clone()).unwrap();
+                self.answers.remove(0)
+            }
+        }
+        let (requests, pending) = latest::channel();
+        let (results, artwork) = latest::channel();
+        let (calls_tx, calls) = channel::unbounded();
+        let worker = thread::spawn(move || {
+            run_artwork(
+                Scripted {
+                    answers: vec![Cover::Failed, Cover::Found("art:A".into()), Cover::Missing],
+                    calls: calls_tx,
+                },
+                pending,
+                results,
+            )
+        });
+        let mut generation = 0;
+        let mut ask = |album: &str| {
+            generation += 1;
+            requests
+                .send(ArtworkRequest {
+                    generation,
+                    track: TrackInfo {
+                        artist: "Artist".into(),
+                        album: album.into(),
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            artwork
+                .ready()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let result = artwork.take().unwrap();
+            assert_eq!(result.generation, generation);
+            result.cover
+        };
+        assert_eq!(ask("A"), Cover::Failed);
+        assert_eq!(ask("A"), Cover::Found("art:A".into())); // failure was not cached
+        assert_eq!(ask("B"), Cover::Missing);
+        assert_eq!(ask("A"), Cover::Found("art:A".into()));
+        assert_eq!(ask("B"), Cover::Missing);
+        drop(requests);
+        worker.join().unwrap();
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["A", "A", "B"]);
     }
 
     #[test]
@@ -293,6 +376,7 @@ mod tests {
             generation,
             track: TrackInfo {
                 title: title.into(),
+                album: title.into(),
                 ..Default::default()
             },
         };

@@ -14,6 +14,9 @@ binary="$app/Contents/MacOS/swoncord"
 [[ $(lipo -archs "$binary") == arm64 ]]
 [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist") == "$version" ]]
 /usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$app/Contents/Info.plist"
+# Menu-bar only (no Dock icon while launching), and SMAppService needs macOS 13.
+[[ $(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$app/Contents/Info.plist") == true ]]
+[[ $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist") == 13.0 ]]
 
 # Rust dependencies are linked statically; the app must not depend on Homebrew
 # libraries or other files that are only present on the build runner.

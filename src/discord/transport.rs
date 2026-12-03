@@ -1,7 +1,8 @@
 //! Discord I/O and retry scheduling, owned exclusively by the presence worker.
 
 use super::ipc::IpcClient;
-use super::playback::Presence;
+use super::playback::{Anchor, Presence};
+use crate::track::TrackInfo;
 use discord_rich_presence::activity;
 use log::{debug, info, warn};
 use std::fmt::Debug;
@@ -11,7 +12,12 @@ use std::time::{Duration, Instant};
 const DISCORD_APP_ID: &str = "1076384656850698240";
 const FIELD_MAX: usize = 128;
 const UPDATE_THROTTLE: Duration = Duration::from_secs(4);
+/// An unchanged presence is rewritten this often. The write is what notices a
+/// restarted Discord and picks up clients that appeared since the last one.
+const KEEPALIVE: Duration = Duration::from_secs(15);
 const RECV_TIMEOUT: Duration = Duration::from_secs(5);
+/// Sleep when connected with nothing shown: only an event can create work.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
@@ -149,11 +155,37 @@ impl Transport for DiscordTransport {
     }
 }
 
+/// What Discord was last told, to recognize a presence that has not changed.
+struct Published {
+    track: TrackInfo,
+    cover: Option<String>,
+    anchor: Option<Anchor>,
+}
+
+impl Published {
+    fn of(presence: &Presence<'_>) -> Self {
+        Self {
+            track: presence.track.clone(),
+            cover: presence.cover.map(str::to_owned),
+            anchor: presence.anchor,
+        }
+    }
+
+    fn matches(&self, presence: &Presence<'_>) -> bool {
+        self.track == *presence.track
+            && self.cover.as_deref() == presence.cover
+            && self.anchor == presence.anchor
+    }
+}
+
 pub(super) struct Connection<T, C> {
     transport: T,
     clock: C,
     connected: bool,
     active: bool,
+    published: Option<Published>,
+    /// When `publish` next has a write to make without a new event.
+    due: Option<Instant>,
     last_updated: Option<Instant>,
     retry_at: Option<Instant>,
     retry_delay: Duration,
@@ -166,6 +198,8 @@ impl<T: Transport, C: Clock> Connection<T, C> {
             clock,
             connected: false,
             active: false,
+            published: None,
+            due: None,
             last_updated: None,
             retry_at: None,
             retry_delay: RETRY_INITIAL,
@@ -187,27 +221,42 @@ impl<T: Transport, C: Clock> Connection<T, C> {
             // Synchronize even when disabled/paused: don't assume the remote
             // state after reconnecting, and don't throttle the first write.
             self.active = true;
+            self.published = None;
             self.last_updated = None;
             self.retry_at = None;
         }
 
-        if !force
-            && self
-                .last_updated
-                .is_some_and(|last| now.duration_since(last) < UPDATE_THROTTLE)
-        {
+        self.due = None;
+        if presence.is_none() && !self.active {
             return;
         }
-        let active = presence.is_some();
+        if !force && let Some(last) = self.last_updated {
+            let unchanged = match (&presence, &self.published) {
+                (Some(presence), Some(published)) => published.matches(presence),
+                _ => false,
+            };
+            let interval = if unchanged {
+                KEEPALIVE
+            } else {
+                UPDATE_THROTTLE
+            };
+            if now.duration_since(last) < interval {
+                self.due = Some(last + interval);
+                return;
+            }
+        }
+        let published = presence.as_ref().map(Published::of);
         let result = match presence {
             Some(presence) => self.transport.update(&presence),
-            None if self.active => self.transport.clear(),
-            None => return,
+            None => self.transport.clear(),
         };
         match result {
             Ok(()) => {
-                self.active = active;
-                self.last_updated = Some(self.clock.now());
+                let now = self.clock.now();
+                self.active = published.is_some();
+                self.due = self.active.then(|| now + KEEPALIVE);
+                self.published = published;
+                self.last_updated = Some(now);
                 self.retry_delay = RETRY_INITIAL;
             }
             Err(e) => {
@@ -219,6 +268,8 @@ impl<T: Transport, C: Clock> Connection<T, C> {
 
     fn failed(&mut self) {
         self.connected = false;
+        self.published = None;
+        self.due = None;
         self.transport.disconnect();
         self.retry_at = Some(self.clock.now() + self.retry_delay);
         self.retry_delay = (self.retry_delay * 2).min(RETRY_MAX);
@@ -229,13 +280,10 @@ impl<T: Transport, C: Clock> Connection<T, C> {
         if let Some(retry_at) = self.retry_at {
             return retry_at.saturating_duration_since(now).min(RECV_TIMEOUT);
         }
-        if let Some(last) = self.last_updated {
-            let remaining = (last + UPDATE_THROTTLE).saturating_duration_since(now);
-            if !remaining.is_zero() {
-                return remaining.min(RECV_TIMEOUT);
-            }
+        match self.due {
+            Some(due) => due.saturating_duration_since(now),
+            None => IDLE_TIMEOUT,
         }
-        RECV_TIMEOUT
     }
 }
 
@@ -255,7 +303,6 @@ fn presence_field(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::track::TrackInfo;
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::rc::Rc;
@@ -347,7 +394,7 @@ mod tests {
         let mut connection = Connection::new(FakeTransport::default(), clock.clone());
         let track = TrackInfo::default();
         connection.publish(presence(&track), false);
-        clock.advance(4);
+        clock.advance(15);
         connection.transport.fail_write = true;
         connection.publish(presence(&track), false);
         assert!(!connection.connected);
@@ -406,6 +453,68 @@ mod tests {
         assert_eq!(connection.transport.writes.len(), 1);
         connection.publish(None, true);
         assert_eq!(connection.transport.writes, vec![Some("".into()), None]);
+    }
+
+    #[test]
+    fn unchanged_presence_is_only_rewritten_as_a_keepalive() {
+        let clock = FakeClock(Rc::new(Cell::new(Instant::now())));
+        let mut connection = Connection::new(FakeTransport::default(), clock.clone());
+        let first = TrackInfo {
+            title: "First".into(),
+            ..Default::default()
+        };
+        let second = TrackInfo {
+            title: "Second".into(),
+            ..Default::default()
+        };
+        connection.publish(presence(&first), false);
+        assert_eq!(connection.wait_timeout(), KEEPALIVE);
+        clock.advance(10);
+        connection.publish(presence(&first), false);
+        assert_eq!(connection.transport.writes.len(), 1);
+        assert_eq!(connection.wait_timeout(), Duration::from_secs(5));
+        clock.advance(5);
+        connection.publish(presence(&first), false);
+        assert_eq!(connection.transport.writes.len(), 2); // keepalive
+
+        // A change is written as soon as the throttle allows, not at the keepalive.
+        clock.advance(1);
+        connection.publish(presence(&second), false);
+        assert_eq!(connection.transport.writes.len(), 2);
+        assert_eq!(connection.wait_timeout(), Duration::from_secs(3));
+        clock.advance(3);
+        connection.publish(presence(&second), false);
+        assert_eq!(
+            connection.transport.writes.last().unwrap().as_deref(),
+            Some("Second")
+        );
+
+        // Cover or progress changes count as changes too.
+        clock.advance(4);
+        connection.publish(
+            Some(Presence {
+                track: &second,
+                cover: Some("art"),
+                anchor: None,
+            }),
+            false,
+        );
+        assert_eq!(connection.transport.writes.len(), 4);
+    }
+
+    #[test]
+    fn idle_connection_sleeps_until_an_event() {
+        let clock = FakeClock(Rc::new(Cell::new(Instant::now())));
+        let mut connection = Connection::new(FakeTransport::default(), clock.clone());
+        let track = TrackInfo::default();
+        connection.publish(presence(&track), false);
+        clock.advance(4);
+        connection.publish(None, false);
+        assert_eq!(connection.transport.writes, vec![Some("".into()), None]);
+        assert_eq!(connection.wait_timeout(), IDLE_TIMEOUT);
+        clock.advance(3600);
+        connection.publish(None, false);
+        assert_eq!(connection.transport.writes.len(), 2);
     }
 
     #[test]

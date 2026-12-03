@@ -1,2 +1,4 @@
 <key>NSAppleEventsUsageDescription</key>
 <string>Swoncord reads the current track and playback position from Swinsian to display your listening activity in Discord.</string>
+<key>LSUIElement</key>
+<true/>

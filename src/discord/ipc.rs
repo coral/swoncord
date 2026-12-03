@@ -4,7 +4,7 @@ use discord_rich_presence::activity::Activity;
 use serde_json::{Value, json};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -47,7 +47,7 @@ impl IpcClient {
         let deadline = Instant::now() + IO_TIMEOUT;
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         socket.connect_timeout(&SockAddr::unix(path)?, remaining(deadline)?)?;
-        let mut client = Self::from_stream(socket.into())?;
+        let mut client = Self::from_stream(OwnedFd::from(socket).into())?;
         client.send(0, &json!({"v": 1, "client_id": app_id}), deadline)?;
         client.receive_reply(None, deadline)?;
         Ok(client)

@@ -3,6 +3,7 @@
 //! and reaped, so recovery never leaks an increasing number of stuck threads.
 
 use super::albumart::{AlbumArtRequester, ArtworkLookup};
+use super::playback::Cover;
 use crate::{error::Error, track::TrackInfo};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
@@ -50,7 +51,7 @@ pub(crate) fn run_helper() -> Result<bool, Box<dyn std::error::Error>> {
 pub(super) struct ArtworkProcess;
 
 impl ArtworkLookup for ArtworkProcess {
-    fn lookup(&mut self, track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Option<String> {
+    fn lookup(&mut self, track: &TrackInfo, cancelled: &dyn Fn() -> bool) -> Cover {
         let result = (|| -> io::Result<Value> {
             let mut command = Command::new(std::env::current_exe()?);
             command.args([HELPER_FLAG, &track.artist, &track.album]);
@@ -61,19 +62,25 @@ impl ArtworkLookup for ArtworkProcess {
             Ok(reply) => {
                 if let Some(error) = reply.get("error") {
                     log::warn!("Artwork lookup failed: {error}");
+                    return Cover::Failed;
                 }
-                reply
-                    .get("cover")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
+                // The helper answers null only when the search completed.
+                match reply.get("cover") {
+                    Some(Value::String(cover)) => Cover::Found(cover.clone()),
+                    Some(Value::Null) => Cover::Missing,
+                    _ => {
+                        log::warn!("Artwork helper sent an unexpected reply: {reply}");
+                        Cover::Failed
+                    }
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                 log::info!("Artwork lookup cancelled: superseded by a different album");
-                None
+                Cover::Failed
             }
             Err(error) => {
                 log::warn!("Artwork helper failed (next attempt uses fresh clients): {error}");
-                None
+                Cover::Failed
             }
         }
     }

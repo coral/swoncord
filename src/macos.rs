@@ -4,15 +4,16 @@
 //! the main thread (enforced by [`MainThreadMarker`]) so macOS can dispatch
 //! events to the app delegate.
 
-use crossbeam::channel::Sender;
+use crossbeam_channel::Sender;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
-    NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength,
 };
 use objc2_foundation::{NSBundle, NSSize, NSString};
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
@@ -102,6 +103,18 @@ define_class!(
             }
             // Re-read the authoritative status rather than assuming the toggle
             // took effect — registration can land in RequiresApproval, etc.
+            set_check(&self.ivars().item, autostart_enabled(&service));
+        }
+    }
+
+    unsafe impl NSObjectProtocol for AutostartTarget {}
+
+    unsafe impl NSMenuDelegate for AutostartTarget {
+        // The login item can also be changed in System Settings; re-read it
+        // each time the menu opens so the checkmark is never stale.
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, _menu: &NSMenu) {
+            let service = unsafe { SMAppService::mainAppService() };
             set_check(&self.ivars().item, autostart_enabled(&service));
         }
     }
@@ -222,6 +235,9 @@ impl Wrapper {
             item.setTarget(Some(&target));
         }
         self.menu.addItem(&item);
+        // The menu's delegate is weak too; `self.autostart_target` keeps it alive.
+        self.menu
+            .setDelegate(Some(ProtocolObject::from_ref(&*target)));
         self.autostart_target = Some(target);
     }
 
@@ -243,9 +259,9 @@ impl Wrapper {
     /// Installs the status item and enters the app run loop (blocks until quit).
     pub fn run(&mut self) {
         // Accessory: menu-bar only, hidden from the Dock and app switcher.
+        // No activation: a menu-bar app must not take focus at login.
         self.app
             .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        self.app.activate();
 
         let item = self.setup_status_item();
         item.setMenu(Some(&self.menu));
