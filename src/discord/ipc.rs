@@ -6,7 +6,7 @@ use socket2::{Domain, SockAddr, Socket, Type};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,44 +23,43 @@ impl IpcClient {
         Ok(Self { stream, nonce: 0 })
     }
 
-    pub fn connect(app_id: &str) -> io::Result<Self> {
-        let deadline = Instant::now() + IO_TIMEOUT;
+    /// Every existing Discord IPC socket path. Discord exposes one socket per
+    /// running client and per signed-in account, so there may be several.
+    pub fn socket_paths() -> Vec<PathBuf> {
         let bases = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
             .into_iter()
             .filter_map(std::env::var_os)
             .map(PathBuf::from)
             .chain([PathBuf::from("/tmp")]);
-        let mut last_error =
-            io::Error::new(io::ErrorKind::NotFound, "Discord IPC socket not found");
+        let mut paths = Vec::new();
         for base in bases {
             for index in 0..10 {
                 let path = base.join(format!("discord-ipc-{index}"));
-                if !path.exists() {
-                    continue;
+                if path.exists() && !paths.contains(&path) {
+                    paths.push(path);
                 }
-                let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-                if let Err(error) =
-                    socket.connect_timeout(&SockAddr::unix(path)?, remaining(deadline)?)
-                {
-                    last_error = error;
-                    continue;
-                }
-                let mut client = Self::from_stream(socket.into())?;
-                client.send(0, &json!({"v": 1, "client_id": app_id}), deadline)?;
-                client.receive_reply(None, deadline)?;
-                return Ok(client);
             }
         }
-        Err(last_error)
+        paths
     }
 
-    pub fn set_activity(&mut self, activity: Option<Activity<'_>>) -> io::Result<()> {
+    pub fn connect(path: &Path, app_id: &str) -> io::Result<Self> {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.connect_timeout(&SockAddr::unix(path)?, remaining(deadline)?)?;
+        let mut client = Self::from_stream(socket.into())?;
+        client.send(0, &json!({"v": 1, "client_id": app_id}), deadline)?;
+        client.receive_reply(None, deadline)?;
+        Ok(client)
+    }
+
+    pub fn set_activity(&mut self, activity: Option<&Activity<'_>>) -> io::Result<()> {
         self.set_activity_with_timeout(activity, IO_TIMEOUT)
     }
 
     fn set_activity_with_timeout(
         &mut self,
-        activity: Option<Activity<'_>>,
+        activity: Option<&Activity<'_>>,
         timeout: Duration,
     ) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
@@ -236,7 +235,7 @@ mod tests {
         });
         for _ in 0..2000 {
             client
-                .set_activity(Some(Activity::new().details("Song")))
+                .set_activity(Some(&Activity::new().details("Song")))
                 .unwrap();
         }
         worker.join().unwrap();

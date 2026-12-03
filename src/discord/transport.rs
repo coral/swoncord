@@ -3,8 +3,9 @@
 use super::ipc::IpcClient;
 use super::playback::Presence;
 use discord_rich_presence::activity;
-use log::warn;
+use log::{debug, info, warn};
 use std::fmt::Debug;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const DISCORD_APP_ID: &str = "1076384656850698240";
@@ -34,13 +35,63 @@ pub(super) trait Transport {
     fn disconnect(&mut self);
 }
 
+/// Publishes to every reachable Discord socket: Discord exposes one per
+/// running client and per signed-in account, and the first is not necessarily
+/// the account the user is looking at.
 pub(super) struct DiscordTransport {
-    client: Option<IpcClient>,
+    clients: Vec<(PathBuf, IpcClient)>,
 }
 
 impl DiscordTransport {
     pub fn new() -> Self {
-        Self { client: None }
+        Self {
+            clients: Vec::new(),
+        }
+    }
+
+    /// Connects sockets we are not on yet (a Discord client or account that
+    /// appeared later). Returns the last failure for the caller to report.
+    fn attach(&mut self) -> Option<std::io::Error> {
+        let mut last_error = None;
+        for path in IpcClient::socket_paths() {
+            if self.clients.iter().any(|(known, _)| *known == path) {
+                continue;
+            }
+            match IpcClient::connect(&path, DISCORD_APP_ID) {
+                Ok(client) => {
+                    info!("Discord IPC connected: {}", path.display());
+                    self.clients.push((path, client));
+                }
+                Err(error) => {
+                    // Stale socket files are common; they refuse immediately.
+                    debug!("Discord IPC unavailable at {}: {error:?}", path.display());
+                    last_error = Some(error);
+                }
+            }
+        }
+        last_error
+    }
+
+    /// Writes to every socket, dropping the ones that fail. Fails only when no
+    /// Discord accepted the write, so one dead client cannot disturb the rest.
+    fn write_all(
+        &mut self,
+        mut write: impl FnMut(&mut IpcClient) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut last_error = self.attach();
+        self.clients
+            .retain_mut(|(path, client)| match write(client) {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!("Discord IPC dropped at {}: {error:?}", path.display());
+                    last_error = Some(error);
+                    false
+                }
+            });
+        if self.clients.is_empty() {
+            return Err(last_error.unwrap_or_else(|| std::io::ErrorKind::NotConnected.into()));
+        }
+        Ok(())
     }
 }
 
@@ -48,13 +99,19 @@ impl Transport for DiscordTransport {
     type Error = std::io::Error;
 
     fn connect(&mut self) -> Result<(), Self::Error> {
-        // A fresh socket discards partial frames after a failed exchange.
-        self.client = Some(IpcClient::connect(DISCORD_APP_ID)?);
+        // Fresh sockets discard partial frames after a failed exchange.
+        self.clients.clear();
+        let error = self.attach();
+        if self.clients.is_empty() {
+            return Err(error.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "Discord IPC socket not found")
+            }));
+        }
         Ok(())
     }
 
     fn disconnect(&mut self) {
-        self.client = None;
+        self.clients.clear();
     }
 
     fn update(&mut self, presence: &Presence<'_>) -> Result<(), Self::Error> {
@@ -84,17 +141,11 @@ impl Transport for DiscordTransport {
             }
             payload = payload.timestamps(timestamps);
         }
-        self.client
-            .as_mut()
-            .ok_or(std::io::ErrorKind::NotConnected)?
-            .set_activity(Some(payload))
+        self.write_all(|client| client.set_activity(Some(&payload)))
     }
 
     fn clear(&mut self) -> Result<(), Self::Error> {
-        self.client
-            .as_mut()
-            .ok_or(std::io::ErrorKind::NotConnected)?
-            .set_activity(None)
+        self.write_all(|client| client.set_activity(None))
     }
 }
 
